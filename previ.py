@@ -56,6 +56,8 @@ STATIONS = [
 ]
 
 ZONE_DEMANDEE = {}      # commune -> zone indiquée dans communes.json (facultatif)
+TENDANCE_VILLES = ["Pierrelatte", "Bagnols/Cèze", "Alès", "Avignon", "Nîmes"]   # villes dont on fait la moyenne (clé "_tendance" de communes.json)
+TENDANCE_MODELES = {"icon_eu": 1.0, "ecmwf_ifs025": 1.0, "meteofrance_arpege_europe": 1.0}   # modèles qui couvrent J+2 à J+4
 
 def _lire_coordonnee(v):
     """Accepte [lat, lon], [lat, lon, "zone"], {"lat":…, "lon":…} (ou latitude/longitude) ; virgule décimale tolérée."""
@@ -88,6 +90,8 @@ def _charger_stations(defaut):
         return defaut
     connus = {n: (la, lo) for n, la, lo in defaut}
     out = []
+    if isinstance(data.get("_tendance"), list) and data["_tendance"]:
+        TENDANCE_VILLES[:] = [str(x) for x in data["_tendance"]]
     for nom, v in data.items():
         nom = str(nom)
         if nom.startswith("_"):
@@ -158,6 +162,14 @@ def classe_pluie(v):
             return label
     return "> 200"
 
+HEURE_BASCULE = 15      # avant 15 h (heure de Paris) la page présente le jour même ; à partir de 15 h, le lendemain
+
+def jour_cible(now=None):
+    """Jour présenté par la page. La mise à jour du soir (vers 18 h) présente le lendemain, et ce jour reste affiché
+    jusqu'à 15 h le lendemain : un passage nocturne n'avance donc plus la page au jour suivant."""
+    now = now or datetime.now(PARIS)
+    return now.date() if now.hour < HEURE_BASCULE else (now + timedelta(days=1)).date()
+
 def rnd(x):                      # arrondi "commercial" (0,5 -> haut)
     return None if x is None else int(math.floor(x + 0.5))
 
@@ -197,17 +209,17 @@ def _get_json(req, timeout):
         raise RuntimeError(f"erreur API : {data.get('reason')}")
     return data
 
-def fetch(d, stations=None, batch_size=5, retries=4, timeout=90):
+def fetch(d, stations=None, models=None, jours_avant=1, jours_apres=0, batch_size=5, retries=4, timeout=90):
     """Interroge Open-Meteo par petits lots de communes, sur 2 jours seulement
     (18h UTC de la veille -> fin du jour d), avec nouvelles tentatives en cas d'échec.
     Si un lot échoue, repli automatique : sans les nuages moyens, puis avec AROME seul."""
-    start, end = d - timedelta(days=1), d
+    start, end = d - timedelta(days=jours_avant), d + timedelta(days=jours_apres)
     points = stations or STATIONS
-    modeles = list(MODELS)
+    modeles = list(models or MODELS)
     sans_mid = [v for v in HOURLY if v != "cloud_cover_mid"]
     configs = [("complète", HOURLY, modeles, retries),
                ("sans nuages moyens", sans_mid, modeles, 2),
-               ("AROME seul", sans_mid, modeles[:1], 2)]
+               ("premier modèle seul", sans_mid, modeles[:1], 2)]
     payloads = []
     for i in range(0, len(points), batch_size):
         lot = points[i:i + batch_size]
@@ -249,9 +261,9 @@ def fetch(d, stations=None, batch_size=5, retries=4, timeout=90):
         time.sleep(1)
     return payloads
 
-def demo_data():
-    out, base = [], datetime.now(UTC).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
-    times = [(base + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(24 * 5)]
+def demo_data(n_points=None, models=None, debut=None, jours=5):
+    out, base = [], debut or (datetime.now(UTC).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1))
+    times = [(base + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(24 * jours)]
     n = len(times)
 
     def walk(lo, hi, step):
@@ -261,10 +273,10 @@ def demo_data():
             res.append(v)
         return res
 
-    for _ in STATIONS:
+    for _ in range(n_points or len(STATIONS)):
         h = {"time": times}
         axe = random.choice([320, 340, 150])
-        for m in MODELS:
+        for m in (models or MODELS):
             ph = random.uniform(0, 6)
             h[f"temperature_2m_{m}"] = [12 + 7 * math.sin((i - 9) / 24 * 2 * math.pi) + random.uniform(-0.4, 0.4) for i in range(n)]
             h[f"wind_gusts_10m_{m}"] = walk(15, 90, 7)
@@ -281,15 +293,16 @@ def demo_data():
 
 class Station:
     """Séries horaires (UTC) par modèle + fonctions de fusion pondérée."""
-    def __init__(self, name, payload):
+    def __init__(self, name, payload, models=None):
         self.name = name
+        self.models = models or MODELS
         h = payload["hourly"]
         times = [datetime.strptime(t, "%Y-%m-%dT%H:%M") for t in h["time"]]
         self.series = {}
         for v in HOURLY:
-            for m in MODELS:
+            for m in self.models:
                 arr = h.get(f"{v}_{m}")
-                if arr is None and len(MODELS) == 1:
+                if arr is None and len(self.models) == 1:
                     arr = h.get(v)
                 if arr:
                     self.series[(v, m)] = {t: x for t, x in zip(times, arr) if x is not None}
@@ -301,7 +314,7 @@ class Station:
 
     def mean(self, v, t):
         num = den = 0.0
-        for m, w in MODELS.items():
+        for m, w in self.models.items():
             x = self.raw(v, m, t)
             if x is not None:
                 num += w * x; den += w
@@ -310,7 +323,7 @@ class Station:
     def direction(self, t):
         """Moyenne vectorielle pondérée par vitesse et par poids de modèle."""
         u = v = 0.0; ok = False
-        for m, w in MODELS.items():
+        for m, w in self.models.items():
             d, s = self.raw("wind_direction_10m", m, t), self.raw("wind_speed_10m", m, t)
             if d is None:
                 continue
@@ -319,7 +332,7 @@ class Station:
         return (math.degrees(math.atan2(u, v)) % 360) if ok else None
 
     def codes(self, t):
-        return [c for m in MODELS if (c := self.raw("weather_code", m, t)) is not None]
+        return [c for m in self.models if (c := self.raw("weather_code", m, t)) is not None]
 
 # ------------------------------------------------------------ CALCULS -----
 def sky_stats(st, t0, t1):
@@ -407,6 +420,55 @@ def sun_times_utc(lat, lon, d):
 
 def _rr(x, n=1):
     return None if x is None else round(x, n)
+
+def picto_jour(codes):
+    """Pictogramme représentatif d'une journée à partir de plusieurs pictogrammes (villes x créneaux) : orage s'il concerne
+    au moins 20 % des cas, sinon pluie ou neige à partir de 34 %, sinon brouillard (50 %), sinon le ciel le plus fréquent."""
+    codes = [c for c in codes if c]
+    if not codes:
+        return None
+    K = [cls(c) for c in codes]
+    n = len(codes)
+    def part(*ks): return sum(k in ks for k in K) / n
+    def mode(sel):
+        cand = [c for c, k in zip(codes, K) if sel(k)]
+        if not cand:
+            cand = codes
+        moy = sum(SKY_OF.get(c, 2) for c in cand) / len(cand)
+        return max(set(cand), key=lambda c: (cand.count(c), -abs(SKY_OF.get(c, 2) - moy)))
+    if part("orage") >= 0.2:
+        return mode(lambda k: k == "orage")
+    if part("pluie", "orage", "neige") >= 0.34:
+        return mode(lambda k: k in ("pluie", "neige", "orage"))
+    if part("brume") >= 0.5:
+        return mode(lambda k: k == "brume")
+    return mode(lambda k: k in ("sec", "menace"))
+
+def tendance(d, nb_jours=3, payloads=None):
+    """Tn et Tx moyens (sur les villes de TENDANCE_VILLES) et pictogramme global pour les jours d+1 … d+nb_jours.
+    Définitions identiques au tableau : Tn de 18 h UTC la veille à 18 h UTC, Tx de 6 h à 18 h UTC, ciel sur 6 h-18 h locales."""
+    coords = {n: (la, lo) for n, la, lo in STATIONS}
+    pts = [(v, *coords[v]) for v in TENDANCE_VILLES if v in coords]
+    if not pts:
+        return None
+    payloads = payloads or fetch(d, stations=pts, models=TENDANCE_MODELES, jours_avant=0, jours_apres=nb_jours)
+    sts = [Station(n, p, TENDANCE_MODELES) for (n, _, _), p in zip(pts, payloads)]
+    out = []
+    for k in range(1, nb_jours + 1):
+        dj = d + timedelta(days=k)
+        tns, txs, codes = [], [], []
+        for st in sts:
+            t_all = [x for t in frange(utc_dt(dj - timedelta(days=1), 18), utc_dt(dj, 18)) if (x := st.mean("temperature_2m", t)) is not None]
+            t_jour = [x for t in frange(utc_dt(dj, 6), utc_dt(dj, 18)) if (x := st.mean("temperature_2m", t)) is not None]
+            if len(t_all) >= 18: tns.append(min(t_all))                 # fenêtre suffisamment couverte par les modèles
+            if len(t_jour) >= 8: txs.append(max(t_jour))
+            for _, _, (a, b) in ECHEANCES:
+                if st.mean("temperature_2m", loc_to_utc(dj, (a + b) // 2)) is None:      # pas de donnée de modèle pour ce créneau
+                    continue
+                codes.append(picto(st, loc_to_utc(dj, a), loc_to_utc(dj, b)))
+        out.append({"date": dj, "tn": rnd(sum(tns) / len(tns)) if tns else None, "tx": rnd(sum(txs) / len(txs)) if txs else None,
+                    "picto": picto_jour(codes), "villes": len(sts)})
+    return out
 
 def hourly_series(st, d):
     """24 valeurs horaires (heures locales 0-23 du jour d) pour l'atmogramme de la commune."""
@@ -997,6 +1059,7 @@ def bulletin_litteraire(rows, d):
 
 # ------------------------------------------------------------ CARTE -------
 TABS = ('<nav class="tabs"><button data-v="tableau" class="on">Tableau</button><button data-v="carte">Carte</button>'
+        '<button data-v="tendance">Tendance</button>'
         '<span class="tsep" id="tsep" hidden></span>'
         '<div class="mapbar" id="mapbar" hidden><button data-m="0" class="on">8 h</button><button data-m="1">12 h</button>'
         '<button data-m="2">16 h</button><button data-m="3">Synthèse 24 h</button></div></nav>')
@@ -1014,20 +1077,20 @@ MAP_TEMPLATE = r"""<link rel="stylesheet" href="https://cdnjs.cloudflare.com/aja
   padding:6px 18px;font-size:13px;cursor:pointer;font-family:inherit}
 .tabs button.on,.mapbar button.on{background:var(--acc);color:#06203a;border-color:var(--acc);font-weight:600}
 .mapbar{display:flex;gap:6px;flex-wrap:wrap}
-body.vue-carte{height:100vh;overflow:hidden;display:flex;flex-direction:column;padding:8px 14px 10px}
+body.vue-carte{height:100vh;overflow-x:hidden;overflow-y:auto;display:flex;flex-direction:column;padding:8px 14px 10px}
 body.vue-carte .banner{margin:0 0 6px;flex:none}
 body.vue-carte .banner .logo{display:none}
 body.vue-carte .bl{flex:1;max-width:none;flex-direction:row;align-items:center;gap:22px}
 body.vue-carte .tl h1{font-size:17px;white-space:nowrap}
 body.vue-carte .tl .sub{display:none}
-body.vue-carte #vue-carte{flex:1;min-height:0}
+body.vue-carte #vue-carte{flex:1 0 auto;min-height:0}
 body.vue-carte footer{display:none}
 #mapwrap{height:100%;display:grid;grid-template-columns:400px auto;grid-template-rows:auto minmax(0,1fr);gap:8px 18px;
   justify-content:center;align-content:start}
 .logo-map{grid-column:2;grid-row:1;justify-self:center;height:76px;width:auto;border-radius:8px;
   box-shadow:0 2px 12px rgba(0,0,0,.5);border:1px solid var(--line)}
 #bulside{grid-column:1;grid-row:1 / span 2;min-height:0;display:flex;flex-direction:column;gap:6px}
-#map{grid-column:2;grid-row:2;width:var(--S,860px);height:var(--S,860px);border-radius:10px;border:1px solid var(--line);
+#map{grid-column:2;grid-row:2;width:var(--W,var(--S,860px));height:var(--H,var(--S,860px));border-radius:10px;border:1px solid var(--line);
   background:#0b1d3a;position:relative;overflow:hidden}
 .bulfoot{flex:none;font-size:11px;color:var(--mut);line-height:1.5}.bulfoot a{color:var(--acc)}
 @media (max-width:1100px){
@@ -1073,6 +1136,15 @@ body.vue-carte footer{display:none}
 .mk.xs .mr{font-size:8.5px}
 .mk.xs .mg{font-size:9px;gap:2px;margin-top:0}.mk.xs .mg b{font-size:11px}
 .mk.xs .ar{width:14px;height:14px}
+.mk.ph{padding:2px 3px 3px;border-radius:7px}
+.mk.ph .mn{font-size:9.5px;line-height:10.5px;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;min-height:11px}
+.mk.ph .row{gap:2px;margin:1px 0}
+.mk.ph .mi{height:22px}.mk.ph .pic{height:22px}.mk.ph .emo{font-size:17px;line-height:22px}
+.mk.ph .mt b{font-size:14px}.mk.ph .mt.tx b{font-size:14px}.mk.ph .mt.tn b{font-size:10px}.mk.ph .u{display:none}
+.mk.ph .mr{font-size:8px}
+.mk.ph .mg{font-size:8.5px;gap:2px;margin-top:0}.mk.ph .mg b{font-size:10.5px}
+.mk.ph .ar{width:12px;height:12px}
+.atmo-hint{display:none;color:var(--mut);font-size:11.5px;margin:0 0 4px}
 .mk .wv{text-align:left;line-height:1.2}
 #map.fb{background:radial-gradient(circle at 50% 40%,#12305f,#0a1c3b 75%)}
 .fbx{position:absolute;left:0;top:0;right:0;bottom:0}
@@ -1090,6 +1162,7 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
   padding:14px 18px 12px;box-shadow:0 10px 40px rgba(0,0,0,.6)}
 .atmo-box h3{margin:0 44px 6px 0;font-size:20px;color:#fff;font-weight:600}
 .atmo-box h3 span{color:var(--acc);font-weight:500;font-size:14px}
+.atmo-box h3 .sp{font-style:normal}
 .atmo-x{position:absolute;right:10px;top:8px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line);
   background:#0f2a55;color:#e8f0ff;font-size:20px;line-height:1;cursor:pointer}
 .atmo-x:hover{background:var(--acc);color:#06203a}
@@ -1106,6 +1179,24 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
 .lit .lh{color:var(--acc);font-variant:small-caps;font-weight:700;letter-spacing:.6px;margin-right:4px}
 .lit p.note{font-size:11.5px;color:var(--mut);font-style:italic;text-align:left;margin-top:12px;
   font-family:"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+@media (max-width:760px){
+  body.vue-carte{padding:8px 8px 12px}
+  body.vue-carte .tl h1{white-space:normal;font-size:16px}
+  body.vue-carte .banner{flex-wrap:wrap;gap:6px}
+  body.vue-carte .bl{flex:1 1 100%;flex-direction:column;align-items:flex-start;gap:4px}
+  body.vue-carte .mapctl{margin-left:0;width:100%;justify-content:flex-end}
+  #mapwrap{gap:8px}
+  .logo-map{height:46px}
+  #bulside{max-width:none;width:100%}
+  #b-dens{display:none}
+  .atmo-bg{padding:6px;align-items:flex-start}
+  .atmo-box{padding:10px 10px 8px;max-height:97vh;width:100%;min-width:0;box-sizing:border-box}
+  #atmo-svg{max-width:100%}
+  .atmo-box h3{font-size:17px}.atmo-box h3 span{display:block;margin-top:2px}.atmo-box h3 .sp{display:none}
+  .atmo-hint{display:block}
+  #atmo-svg{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  #atmo-svg svg{min-width:880px}
+}
 </style>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="fond-sombre" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="-0.2551 -0.8582 -0.0866 0.0000 1.2392 -0.2750 -0.9250 -0.0934 0.0000 1.3953 -0.2778 -0.9345 -0.0943 0.0000 1.5184 0.0000 0.0000 0.0000 1.0000 0.0000"/></filter></svg>
 <section id="vue-carte" hidden>
@@ -1122,6 +1213,7 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
   <div class="atmo-box" role="dialog" aria-modal="true" aria-labelledby="atmo-t">
     <button class="atmo-x" type="button" aria-label="Fermer">×</button>
     <h3 id="atmo-t"></h3>
+    <div class="atmo-hint">↔ Faites glisser le graphique pour voir toutes les heures</div>
     <div id="atmo-svg"></div>
   </div>
 </div>
@@ -1130,8 +1222,10 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
 (function(){
   var D = __DATA__;
   var mode = 0, map = null, inited = false, mk = [], lines = [], FB = null;
-  var DENS = {xs:{w:80, h:[62,62,62,82]}, sm:{w:92, h:[82,82,82,100]}, lg:{w:104, h:[136,136,136,170]}}, pref = 'auto', curD = 'sm', BOUNDS = null;
+  var DENS = {ph:{w:70, h:[68,68,68,84]}, xs:{w:80, h:[62,62,62,82]}, sm:{w:92, h:[82,82,82,100]}, lg:{w:104, h:[136,136,136,170]}}, pref = 'auto', curD = 'sm', BOUNDS = null;
+  function isPhone(){ return window.innerWidth <= 760; }
   function wantDens(){
+    if (isPhone()) return 'ph';                 // smartphone : cadres miniatures
     if (pref === 'compact') return 'sm';
     if (pref === 'full') return 'lg';
     if (!inited) return 'sm';
@@ -1155,10 +1249,10 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
   }
   function wind(g, d, dd){
     if (g == null) return '<div class="mg">–</div>';
-    return '<div class="mg">'+arrow(dd, g)+'<span><b>'+g+'</b> km/h</span></div>';
+    return '<div class="mg">'+arrow(dd, g)+'<span><b>'+g+'</b>'+(curD === 'ph' ? '' : ' km/h')+'</span></div>';
   }
   function card(c){
-    var sm = curD !== 'lg', cl = curD === 'xs' ? 'mk xs' : sm ? 'mk sm' : 'mk';
+    var sm = curD !== 'lg', cl = curD === 'ph' ? 'mk ph' : curD === 'xs' ? 'mk xs' : sm ? 'mk sm' : 'mk';
     var name = '<div class="mn">'+esc(c.name)+'</div>';
     if (mode < 3) {
       var e = c.ech[mode], ic = '<div class="mi">'+(D.icons[e.p]||'')+'</div>', tt = '<div class="mt">'+T(e.t)+'</div>';
@@ -1168,7 +1262,8 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     var ic2 = '<div class="mi">'+(D.icons[c.ech[1].p]||'')+'</div>', tx = '<div class="mt tx">'+T(c.tx)+'</div>', tn = '<div class="mt tn">'+T(c.tn)+'</div>';
     return '<div class="'+cl+'">'+name+(sm ? '<div class="row">'+ic2+'<div class="tt">'+tx+tn+'</div></div>' : ic2+tx+tn)+rr+wind(c.gmax, c.gd, c.gdd)+'</div>';
   }
-  var CONT = {top:14, right:14, bottom:30, left:60};   // marges de la carte : commandes à gauche, attribution en bas
+  var CONT = {top:14, right:14, bottom:30, left:60};
+  function setCont(){ var ph = isPhone(); CONT.top = ph ? 8 : 14; CONT.right = ph ? 8 : 14; CONT.bottom = ph ? 44 : 30; CONT.left = ph ? 8 : 60; }   // marges de la carte : commandes à gauche, attribution en bas
   function viewport(){                           // zone visible (coordonnées « layer » de Leaflet, ou pixels de la boîte de repli)
     if (map) { var sz = map.getSize(), tl = map.containerPointToLayerPoint([0, 0]); return {x0: tl.x, y0: tl.y, w: sz.x, h: sz.y}; }
     var b = $('.fbx'); return {x0: 0, y0: 0, w: b ? b.clientWidth : 800, h: b ? b.clientHeight : 800};
@@ -1215,14 +1310,19 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     return C;
   }
   function gridPlan(n, vp, w, h){                // grille (colonnes x lignes) donnant les cases les plus spacieuses pour n cadres
-    var gap = 22, best = null;
+    var gap = (w <= 70 ? 10 : 22), cand = [];
     for (var c = 1; c <= n; c++) {
       var r = Math.ceil(n / c), cw = (vp.w - CONT.left - CONT.right) / c, ch = (vp.h - CONT.top - CONT.bottom) / r;
       var ratio = Math.min(cw / (w + gap), ch / (h + gap));
-      if (ratio < 1) continue;
-      var vide = r * c - n;
-      if (!best || ratio > best.ratio + 0.02 || (Math.abs(ratio - best.ratio) <= 0.02 && vide < best.vide)) best = {c: c, r: r, cw: cw, ch: ch, ratio: ratio, vide: vide};
+      if (ratio >= 1) cand.push({c: c, r: r, cw: cw, ch: ch, ratio: ratio, vide: r * c - n});
     }
+    if (!cand.length) return null;
+    var maxR = Math.max.apply(null, cand.map(function(x){ return x.ratio; })), best = null;
+    cand.forEach(function(x){
+      var ok = isPhone() ? x.ratio >= 0.8 * maxR : x.ratio >= maxR - 0.02;      // smartphone : on tolère des cases un peu plus justes
+      if (!ok) return;
+      if (!best || (isPhone() ? (x.vide < best.vide || (x.vide === best.vide && x.ratio > best.ratio)) : (x.vide < best.vide))) best = x;
+    });
     return best;
   }
   // Vue d'ensemble : les communes sont classées du nord au sud, réparties en rangées de même taille, puis ordonnées d'ouest en est
@@ -1273,15 +1373,24 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
   }
   function fitAll(){                             // vue d'ensemble : toutes les communes à l'écran (les cadres sont répartis sur la grille)
     if (!map || !BOUNDS) return;
-    map.fitBounds(BOUNDS, {paddingTopLeft: [CONT.left + 40, 56], paddingBottomRight: [56, CONT.bottom + 24], animate: false});
+    var ph = isPhone();
+    map.fitBounds(BOUNDS, {paddingTopLeft: [ph ? 20 : CONT.left + 40, ph ? 24 : 56], paddingBottomRight: [ph ? 20 : 56, CONT.bottom + (ph ? 10 : 24)], animate: false});
   }
-  function sizeMap(){                            // carte carrée occupant toute la hauteur restante de l'écran
+  function sizeMap(){                            // carte carrée (ordinateur) ou portrait pleine largeur (smartphone)
     var wrap = $('#mapwrap'); if (!wrap || $('#vue-carte').hidden) return;
-    var narrow = window.innerWidth <= 1100, lm = $('.logo-map'), lh = lm ? lm.offsetHeight : 0;
-    var availH = narrow ? Math.min(window.innerHeight - 170, 900) : wrap.clientHeight - lh - 8;
-    var availW = narrow ? wrap.clientWidth : wrap.clientWidth - 400 - 18;
-    var S = Math.max(380, Math.floor(Math.min(availH, availW, 1400)));
-    $('#map').style.setProperty('--S', S + 'px');
+    setCont();
+    var el = $('#map');
+    if (isPhone()) {
+      el.style.setProperty('--W', Math.floor(wrap.clientWidth) + 'px');
+      el.style.setProperty('--H', Math.floor(Math.max(620, Math.min(window.innerHeight * 0.8, 760))) + 'px');
+    } else {
+      el.style.removeProperty('--W'); el.style.removeProperty('--H');
+      var narrow = window.innerWidth <= 1100, lm = $('.logo-map'), lh = lm ? lm.offsetHeight : 0;
+      var bn = $('.banner'), bb = bn.offsetTop + bn.offsetHeight;
+      var availH = narrow ? Math.min(window.innerHeight - 170, 900) : window.innerHeight - bb - lh - 8 - 14;
+      var availW = narrow ? wrap.clientWidth : wrap.clientWidth - 400 - 18;
+      el.style.setProperty('--S', Math.max(narrow ? 380 : 600, Math.floor(Math.min(availH, availW, 1400))) + 'px');
+    }
     if (map) { map.invalidateSize(); layout(); } else if (inited) layout();
   }
   var started = false;
@@ -1300,7 +1409,7 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     sizeMap();
     curD = wantDens();
     if (window.L) {
-      map = L.map(el, {minZoom:8, maxZoom:14, zoomSnap:0.25, zoomDelta:0.5});
+      map = L.map(el, {minZoom:8, maxZoom:14, zoomSnap:0.25, zoomDelta:0.5, zoomControl:!isPhone()});
       var fonds = {
         'Sombre': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
           {maxZoom:14, className:'tuiles-sombres', attribution:'© OpenStreetMap'}),
@@ -1355,16 +1464,65 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     });
     layout();
   }
+  function vueDepuis(h){ return h === '#carte' || h === '#bulletin' ? 'carte' : h === '#tendance' ? 'tendance' : 'tableau'; }
   function view(v){
     $('#vue-tableau').hidden = (v !== 'tableau');
+    $('#vue-tendance').hidden = (v !== 'tendance');
     $('#vue-carte').hidden = (v !== 'carte');
     document.querySelectorAll('.tabs button[data-v]').forEach(function(b){b.classList.toggle('on', b.dataset.v===v);});
     ['tsep','mapbar','mapctl'].forEach(function(id){ $('#'+id).hidden = (v !== 'carte'); });
     document.body.classList.toggle('vue-carte', v === 'carte');
     if (v === 'carte') { sizeMap(); init(); if (map) { map.invalidateSize(); refresh(); } }
-    try { history.replaceState(null, '', v==='carte' ? '#carte' : location.pathname+location.search); } catch(e) {}
+    try { history.replaceState(null, '', v === 'carte' ? '#carte' : v === 'tendance' ? '#tendance' : location.pathname + location.search); } catch(e) {}
   }
   document.querySelectorAll('.tabs button[data-v]').forEach(function(b){b.onclick=function(){view(b.dataset.v);};});
+  // ---------- Pictogrammes de nuit : dessinés ici quand les fichiers NN_night.png de meteoblue ne sont pas dans le dossier icons
+  // m : lune (1 seule, 2 derrière un grand nuage, 3 petite) ; n : nuage (1 petit … 4 couvert, 5-6 nuage de précipitation) ;
+  // c : cirrus (1-2) ; h : brume ; b : brouillard ; p : précipitation (r pluie, l faible, R forte, s neige, S forte, t faible, x mêlée) ; o : orage
+  var NUIT = {
+    1:{m:1}, 2:{m:1,c:1}, 3:{m:1,c:2}, 4:{m:1,n:1}, 5:{m:1,n:1,c:1}, 6:{m:1,n:1,c:2}, 7:{m:1,n:2}, 8:{m:1,n:2,c:1}, 9:{m:1,n:2,c:2},
+    10:{m:1,n:2,o:1}, 11:{m:1,n:2,c:1,o:1}, 12:{m:1,n:2,c:2,o:1}, 13:{m:1,h:1}, 14:{m:1,h:1,c:1}, 15:{m:1,h:1,c:2},
+    16:{b:1}, 17:{b:1,c:1}, 18:{b:1,c:2}, 19:{m:2,n:3}, 20:{m:2,n:3,c:1}, 21:{m:2,n:3,c:2}, 22:{n:4},
+    23:{n:5,p:'r'}, 24:{n:5,p:'s'}, 25:{n:5,p:'R'}, 26:{n:5,p:'S'}, 27:{n:5,p:'r',o:1}, 28:{n:5,p:'l',o:1}, 29:{n:5,p:'S',o:1}, 30:{n:5,p:'R',o:1},
+    31:{m:3,n:6,p:'r'}, 32:{m:3,n:6,p:'s'}, 33:{n:5,p:'l'}, 34:{n:5,p:'t'}, 35:{n:5,p:'x'}
+  };
+  function nuitSVG(code){                      // contenu d'un pictogramme de nuit, dans un repère 48 x 42
+    var s = NUIT[code]; if (!s) return '';
+    var MOON = 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z', CLOUD = 'M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z';
+    var o = ['<rect x=".5" y=".5" width="47" height="41" rx="6" fill="url(#gNuit)" stroke="#2f5aa0" stroke-opacity=".7"/>'], i;
+    function gr(tr, inner){ return '<g transform="' + tr + '">' + inner + '</g>'; }
+    function moon(tr, op){ return gr(tr, '<path d="' + MOON + '" fill="#f6e7a8"' + (op ? ' opacity="' + op + '"' : '') + '/>'); }
+    function cloud(tr, fill){ return gr(tr, '<path d="' + CLOUD + '" fill="' + (fill || '#cdd7e8') + '" stroke="#f4f7fc" stroke-width="1" stroke-linejoin="round"/>'); }
+    function drop(x, y){ return '<path d="M' + x + ' ' + y + ' l-1.8 5.5" stroke="#5cb8ff" stroke-width="1.9" stroke-linecap="round"/>'; }
+    function flake(x, y){ return '<circle cx="' + x + '" cy="' + y + '" r="1.7" fill="#fff"/>'; }
+    if (s.b) {                                 // brouillard : barres
+      [[8,10,34],[6,17,30],[10,24,34],[8,31,24]].forEach(function(b){ o.push('<rect x="' + b[0] + '" y="' + b[1] + '" width="' + b[2] + '" height="3.6" rx="1.8" fill="#a9b8cf" opacity=".9"/>'); });
+    }
+    if (s.c) {                                 // cirrus : fins traits en haut à droite
+      o.push('<path d="M21 6 Q31 3 43 6 M25 10.5 Q33 8.5 41 10.5" stroke="#d6e4ff" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".9"/>');
+      if (s.c > 1) o.push('<path d="M6 9 Q12 7 19 9" stroke="#d6e4ff" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".8"/>');
+    }
+    if (s.m === 1) o.push(s.n || s.h ? moon('translate(4,3) scale(1.0)') : moon('translate(8,6) scale(1.2)'));
+    if (s.m === 2) o.push(moon('translate(6,2) scale(1.05)'));
+    if (s.m === 3) o.push(moon('translate(2,1) scale(.8)'));
+    if (s.h) { o.push('<rect x="7" y="31" width="34" height="3" rx="1.5" fill="#a9b8cf" opacity=".5"/><rect x="11" y="36" width="26" height="3" rx="1.5" fill="#a9b8cf" opacity=".4"/>'); }
+    if (s.n === 1) o.push(cloud('translate(21,19) scale(.85)'));
+    if (s.n === 2) o.push(cloud('translate(14,13) scale(1.05)'));
+    if (s.n === 3) o.push(cloud('translate(8,12) scale(1.25)'));
+    if (s.n === 4) { o.push(cloud('translate(18,4) scale(1.05)', '#8c99b0')); o.push(cloud('translate(5,12) scale(1.3)')); }
+    if (s.n === 5) o.push(cloud('translate(6,3) scale(1.35)'));
+    if (s.n === 6) o.push(cloud('translate(12,6) scale(1.15)'));
+    if (s.p) {
+      var X = {r:[14,22,30], l:[18,26], R:[11,17,23,29,35], s:[14,22,30], S:[11,17,23,29,35], t:[18,26], x:[14,22,30]}[s.p];
+      if (s.o) X = X.filter(function(x){ return Math.abs(x - 23) > 5; });          // la place centrale est pour l'éclair
+      X.forEach(function(x, k){
+        var snow = (s.p === 's' || s.p === 'S' || s.p === 't' || (s.p === 'x' && k === 1));
+        o.push(snow ? flake(x, 35 + (k % 2) * 3) : drop(x, 32 + (k % 2) * 1.5));
+      });
+    }
+    if (s.o) o.push('<path d="' + (s.p ? 'M26 23 L19 33 L24 33 L21 41 L31 29 L26 29 Z' : 'M31 25 L25 35 L29.5 35 L27 41 L36 30 L31.5 30 Z') + '" fill="#ffd54f" stroke="#c99a00" stroke-width=".5" stroke-linejoin="round"/>');
+    return o.join('');
+  }
   // ---------- Atmogramme horaire (24 h) d'une commune ----------
   var DIRS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSO','SO','OSO','O','ONO','NO','NNO'];
   function comp(d){ return d == null ? '' : DIRS[Math.floor((((d % 360) + 360) % 360) / 22.5 + 0.5) % 16]; }
@@ -1403,7 +1561,8 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     var BOLD = ' font-weight="600"';
     o.push('<svg viewBox="0 0 1000 570" width="100%" role="img" aria-label="Atmogramme de ' + esc(c.name) + '" style="display:block">');
     o.push('<defs><linearGradient id="gT" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4fc3f7" stop-opacity=".5"/>'
-         + '<stop offset="1" stop-color="#4fc3f7" stop-opacity="0"/></linearGradient></defs>');
+         + '<stop offset="1" stop-color="#4fc3f7" stop-opacity="0"/></linearGradient>'
+         + '<linearGradient id="gNuit" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#10264d"/><stop offset="1" stop-color="#1d3f76"/></linearGradient></defs>');
     // --- Heures (en haut) puis ciel heure par heure (pictogrammes ; nuit : versions « night » si disponibles, sinon jour estompé)
     for (var hq = 0; hq < 24; hq++) {
       var ech = (hq === 8 || hq === 12 || hq === 16);
@@ -1414,9 +1573,9 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     for (var q = 0; q < 24; q++) {
       var code = H.pi ? H.pi[q] : null, inf = code != null ? IS[code] : null;
       if (!inf) continue;
-      var nuit = H.nu && H.nu[q], src = (nuit && inf.n) ? inf.n : inf.d, lab = esc(inf.l + (nuit ? ' (nuit)' : ''));
-      if (src) o.push('<image href="' + src + '" x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" preserveAspectRatio="xMidYMid meet"'
-                      + (nuit && !inf.n ? ' opacity=".45"' : '') + '><title>' + lab + '</title></image>');
+      var nuit = H.nu && H.nu[q], src = nuit ? inf.n : inf.d, lab = esc(inf.l + (nuit ? ' (nuit)' : ''));
+      if (src) o.push('<image href="' + src + '" x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" preserveAspectRatio="xMidYMid meet"><title>' + lab + '</title></image>');
+      else if (nuit && NUIT[code]) o.push('<svg x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" viewBox="0 0 48 42" preserveAspectRatio="xMidYMid meet"><title>' + lab + '</title>' + nuitSVG(code) + '</svg>');
       else o.push(tx(X(q), 52, inf.e, '#fff', 28, 'middle', nuit ? ' opacity=".5"' : ''));
     }
     o.push('<g transform="translate(0,68)">');
@@ -1516,7 +1675,7 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
   function openAtmo(i){
     var c = D.communes[i]; if (!c) return;
     var sun = c.hr && c.hr.sun ? ' · soleil : lever ' + c.hr.sun[0].replace(':', ' h ') + ', coucher ' + c.hr.sun[1].replace(':', ' h ') : '';
-    $('#atmo-t').innerHTML = esc(c.name) + ' <span>· atmogramme du ' + esc((D.jour || '').toLowerCase()) + ' (heure locale)' + esc(sun) + '</span>';
+    $('#atmo-t').innerHTML = esc(c.name) + ' <span><i class="sp">· </i>atmogramme du ' + esc((D.jour || '').toLowerCase()) + ' (heure locale)' + esc(sun) + '</span>';
     $('#atmo-svg').innerHTML = c.hr ? atmoSVG(c) : '<p style="color:#9db8e6">Données horaires indisponibles.</p>';
     $('#atmo').hidden = false;
     $('.atmo-x').focus();
@@ -1528,7 +1687,7 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     if (e.key !== 'Escape') return;
     if (!$('#atmo').hidden) closeAtmo();
   });
-  document.querySelectorAll('#vue-tableau th.clk').forEach(function(th){
+  document.querySelectorAll('#vue-tableau .clk').forEach(function(th){
     var i = D.communes.findIndex(function(c){ return c.name === th.dataset.n; });
     th.onclick = function(){ if (i >= 0) openAtmo(i); };
     th.onkeydown = function(e){ if ((e.key === 'Enter' || e.key === ' ') && i >= 0) { e.preventDefault(); openAtmo(i); } };
@@ -1545,11 +1704,11 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     this.textContent = 'Cadres : ' + (pref === 'auto' ? 'auto' : pref === 'compact' ? 'compacts' : 'détaillés');
     refresh();
   };
-  window.addEventListener('resize', sizeMap);
+  window.addEventListener('resize', function(){ sizeMap(); if (inited) refresh(); });
   var lgm = $('.logo-map'); if (lgm) lgm.addEventListener('load', sizeMap);
   var h0 = location.hash;
-  view(h0 === '#carte' || h0 === '#bulletin' ? 'carte' : 'tableau');
-  window.addEventListener('hashchange', function(){ view(location.hash === '#carte' ? 'carte' : 'tableau'); });
+  view(vueDepuis(h0));
+  window.addEventListener('hashchange', function(){ view(vueDepuis(location.hash)); });
 })();
 </script>
 """
@@ -1622,7 +1781,82 @@ def wind_cell(g, d):
 def temp_cell(t):
     return "–" if t is None else f'<b>{t}<span class="u">°C</span></b>'
 
-def render(rows, d, generated):
+def tendance_html(tend):
+    if not tend or all(j["tx"] is None and j["tn"] is None for j in tend):
+        return '<p class="tnote">Prévisions des jours suivants momentanément indisponibles.</p>'
+    cartes = []
+    for j in tend:
+        dj = j["date"]
+        cartes.append(f'<article class="tc"><div class="td">{cap(JOURS[dj.weekday()])}<b>{dj.day} {MOIS[dj.month-1]}</b></div>'
+                      f'<div class="tp">{icon_html(j["picto"]) if j["picto"] else ""}</div>'
+                      f'<div class="tt tx">{temp_cell(j["tx"])}</div><div class="tt tn">{temp_cell(j["tn"])}</div>'
+                      f'<div class="tl">maximale · minimale</div></article>')
+    noms = {n for n, _, _ in STATIONS}
+    villes = [v for v in TENDANCE_VILLES if v in noms]
+    return ('<div class="tgrid">' + "".join(cartes) + "</div>"
+            f'<p class="tnote">Températures : moyenne de {len(villes)} villes ({", ".join(villes)}). Pictogramme global de la journée (6 h - 18 h). '
+            "Modèles : ICON-EU, ECMWF IFS et ARPEGE Europe, moyennés. La fiabilité diminue avec l’échéance.</p>")
+
+def mobile_cards(rows):
+    """Une fiche par commune, lisible sur smartphone (remplace le tableau sur écran étroit)."""
+    out = []
+    for name, r, _ in rows:
+        ech = "".join(
+            f'<div class="mx"><div class="lb">{label}</div><div class="mi">{icon_html(e["picto"])}</div>'
+            f'<div class="mt">{temp_cell(e["t"])}</div><div class="mw">{wind_cell(e["gust"], e["dir"])}</div></div>'
+            for (label, _, _), e in zip(ECHEANCES, r["ech"]))
+        syn = (f'<div class="ms tnn"><span class="a">Tn</span>{temp_cell(r["tn"])}</div>'
+               f'<div class="ms txx"><span class="a">Tx</span>{temp_cell(r["tx"])}</div>'
+               f'<div class="ms"><span class="a">Pluie</span>{classe_pluie(r["rr"])} <small>mm</small></div>'
+               f'<div class="ms"><span class="a">Rafale max</span>{wind_cell(r["gmax"], r["gmax_dir"])}</div>')
+        out.append(f'<article class="mc clk" data-n="{hesc(name)}" tabindex="0" role="button"><h3>{hesc(name)}</h3>'
+                   f'<div class="me">{ech}</div><div class="msyn">{syn}</div></article>')
+    return "".join(out)
+
+EXTRA_CSS = """
+/* ---- onglet Tendance ---- */
+.tgrid{display:grid;grid-template-columns:repeat(3,minmax(0,270px));gap:18px;justify-content:center;margin:18px 0 10px}
+.tc{background:linear-gradient(180deg,#143262,#0f2a55);border:1px solid var(--line);border-radius:14px;padding:16px 12px 14px;text-align:center}
+.tc .td{color:var(--mut);font-size:15px;line-height:1.3}.tc .td b{display:block;color:#fff;font-size:20px}
+.tc .tp{height:112px;display:flex;align-items:center;justify-content:center;margin:10px 0 6px}
+.tc .tp .pic{height:104px}.tc .tp .emo{font-size:76px;line-height:104px}
+.tc .tx b{font-size:46px;color:#ff1f1f}.tc .tn b{font-size:32px;color:#4dc3ff}
+.tc .tl{color:var(--mut);font-size:12px;margin-top:4px}
+.tnote{text-align:center;color:var(--mut);font-size:12.5px;max-width:880px;margin:10px auto 0;line-height:1.55}
+/* ---- fiches pour smartphone ---- */
+.mcards{display:none}
+.mc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 10px 8px;cursor:pointer}
+.mc h3{margin:0 0 6px;font-size:17px;color:#fff}
+.me{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.mx{background:rgba(255,255,255,.045);border-radius:10px;padding:5px 2px 6px;text-align:center}
+.mx .lb{color:var(--acc);font-size:12px;font-weight:700}
+.mx .mi{height:40px;display:flex;align-items:center;justify-content:center}.mx .pic{height:38px}.mx .emo{font-size:30px;line-height:38px}
+.mx .mt b{font-size:24px}.mx .mw{font-size:12px;white-space:nowrap}.mx .mw b{font-size:15px}
+.msyn{display:grid;grid-template-columns:1fr 1fr;gap:3px 12px;margin-top:8px;padding-top:7px;border-top:1px solid var(--line);font-size:14px}
+.ms{white-space:nowrap}.ms .a{color:var(--mut);font-size:12px;margin-right:5px}
+.ms.tnn b{color:#4dc3ff}.ms.txx b{color:#ff3b3b}
+@media (max-width:760px){
+  body{padding:10px 10px 16px}
+  h1{font-size:17px}.sub{font-size:12px}
+  .banner{display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px 10px;margin-bottom:8px}
+  .bl{display:contents}
+  .tl{grid-column:1;grid-row:1}
+  .logo{grid-column:2;grid-row:1;height:54px;margin:0}
+  .tabs{grid-column:1 / -1;grid-row:2}
+  .mapctl{grid-column:1 / -1;grid-row:3;margin:0;width:100%;justify-content:flex-end}
+  .tabs button,.mapbar button,.mapctl button{padding:8px 11px;font-size:13.5px}
+  .tsep{display:none}
+  .wrap{display:none}
+  .mcards{display:grid;grid-template-columns:1fr;gap:10px}
+  .tgrid{grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .tc{padding:10px 4px}.tc .td{font-size:12px}.tc .td b{font-size:14px}
+  .tc .tp{height:70px;margin:6px 0 4px}.tc .tp .pic{height:64px}.tc .tp .emo{font-size:46px;line-height:64px}
+  .tc .tx b{font-size:28px}.tc .tn b{font-size:20px}.tc .tl{font-size:10px}
+  footer{font-size:11px}
+}
+"""
+
+def render(rows, d, generated, tend=None):
     head = "".join(f'<th colspan="3" class="grp">{e[0]}</th>' for e in ECHEANCES)
     sub = "".join('<th class="s">Temps</th><th class="s">T°</th><th class="s">Rafales</th>' for _ in ECHEANCES)
     body = []
@@ -1637,6 +1871,9 @@ def render(rows, d, generated):
             f'<td class="x rr">{rr} <small>mm</small></td>'
             f'<td class="x g">{wind_cell(r["gmax"], r["gmax_dir"])}</td></tr>')
     tabs = TABS
+    extra_css = EXTRA_CSS
+    mcards = mobile_cards(rows)
+    tendance_block = tendance_html(tend)
     mapctl = MAPCTL
     carte = MAP_TEMPLATE.replace("__DATA__", map_payload(rows, d)).replace("__BULLETIN__", bulletin_du_jour(rows, d)).replace("__EDITE__", generated)
     titre = f"{JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month-1]} {d.year}"
@@ -1680,6 +1917,7 @@ td.g{{text-align:left;min-width:92px}}
 .bul{{margin-top:12px;background:var(--card);border-left:4px solid var(--acc);border-radius:8px;padding:10px 16px}}.bul h2{{margin:0 0 6px;font-size:14px;color:var(--acc);letter-spacing:.5px;text-transform:uppercase}}.bul p{{margin:3px 0;font-size:14px;line-height:1.45}} .bul b{{color:#fff}}
 footer{{color:var(--mut);font-size:11px;margin-top:8px;line-height:1.5}}
 @media (max-width:900px){{table{{font-size:12px}} .pic{{height:24px}}}}
+{extra_css}
 </style></head><body>
 <div class="banner"><div class="bl"><div class="tl"><h1>Météo-Midi <span>· Prévisions {titre}</span></h1>
 <div class="sub">Édité le {generated}</div></div>
@@ -1695,7 +1933,9 @@ footer{{color:var(--mut);font-size:11px;margin-top:8px;line-height:1.5}}
 <tbody>
 {chr(10).join(body)}
 </tbody></table></div>
+<div class="mcards">{mcards}</div>
 </div>
+<div id="vue-tendance" hidden>{tendance_block}</div>
 {carte}
 <footer>Échéances en heure locale · Tn : 18 h UTC veille → 18 h UTC · Tx : 6 h → 18 h UTC ·
 Pluie et rafale max : 18 h UTC veille → 18 h UTC · Flèche du vent : sens vers lequel il souffle, colorée selon la rafale
@@ -1711,14 +1951,25 @@ def main():
     ap.add_argument("--demo", action="store_true")
     ap.add_argument("--out", default="previ.html")
     a = ap.parse_args()
-    d = date.fromisoformat(a.date) if a.date else (datetime.now(PARIS) + timedelta(days=1)).date()
+    d = date.fromisoformat(a.date) if a.date else jour_cible()
     payloads = demo_data() if a.demo else fetch(d)
     rows = []
     for (name, _, _), p in zip(STATIONS, payloads):
         st = Station(name, p)
         r = compute(st, d)
         rows.append((name, r, r["models"] < len(MODELS)))
-    html = render(rows, d, datetime.now(PARIS).strftime("%d/%m/%Y %H:%M"))
+    try:                                            # onglet « Tendance » : ne doit jamais empêcher la publication de la page
+        if a.demo:
+            n = len([v for v in TENDANCE_VILLES if v in {x for x, _, _ in STATIONS}])
+            coords = {x: (la, lo) for x, la, lo in STATIONS}
+            pts = [(v, *coords[v]) for v in TENDANCE_VILLES if v in coords]
+            tend = tendance(d, payloads=demo_data(len(pts), TENDANCE_MODELES, datetime(d.year, d.month, d.day) - timedelta(days=2), 8)) if pts else None
+        else:
+            tend = tendance(d)
+    except Exception as e:
+        print(f"Avertissement : tendance indisponible ({type(e).__name__} {e}).", file=sys.stderr)
+        tend = None
+    html = render(rows, d, datetime.now(PARIS).strftime("%d/%m/%Y %H:%M"), tend)
     Path(a.out).write_text(html, encoding="utf-8")
     logo = Path(__file__).with_name("logo.jpg")
     if logo.exists():
