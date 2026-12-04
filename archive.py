@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import previ
-from previ import ECHEANCES, PARIS, STATIONS, Station, frange, loc_to_utc, utc_dt
+from previ import ECHEANCES, PARIS, STATIONS, Station, frange, jour_cible, loc_to_utc, utc_dt
 
 DATA = Path("data")
 API = "https://www.infoclimat.fr/opendata/"
@@ -160,7 +160,11 @@ def fc_metrics(st, d):
     m["models"] = len(st.models_used)
     return m
 
-def run_forecast(d, token):
+def run_forecast(d, token, ecraser=False):
+    ffile = DATA / "forecasts" / f"{d}.json"
+    if ffile.exists() and not ecraser:           # la prévision du soir est la référence : un passage nocturne ne l'écrase pas
+        print(f"Prévisions {d} déjà archivées : conservées.")
+        return
     meta = jload(DATA / "stations.json", {})
     if token:
         meta = ensure_meta(REF_IDS, token, meta)
@@ -302,7 +306,7 @@ def main():
     brut = os.environ.get("INFOCLIMAT_TOKEN", "")
     token = brut.strip().strip("\"'").strip()               # tolère espaces, retour à la ligne, guillemets collés
     today = datetime.now(PARIS).date()
-    d = datetime.strptime(a.date, "%Y-%m-%d").date() if a.date else today + timedelta(days=1)
+    d = datetime.strptime(a.date, "%Y-%m-%d").date() if a.date else jour_cible()
     if token:
         note(f"Clé Infoclimat reçue : {len(token)} caractères"
              + (f" ({len(brut) - len(token)} caractère(s) superflu(s) retiré(s))" if len(brut) != len(token) else ""), erreur=False)
