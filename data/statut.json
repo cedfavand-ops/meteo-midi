@@ -1,7 +1,7 @@
 {
  "cle_infoclimat_presente": true,
  "erreurs": [
-  "Infoclimat ['07563'] [crochets en clair] : HTTP 400 Bad Request ; réponse du serveur : '{\"errors\":[\"Wrong IP address\"]}'",
+  "Infoclimat ['000FU'] [crochets en clair] : HTTP 400 Bad Request ; réponse du serveur : '{\"errors\":[\"Wrong IP address\"]}'",
   "Clé Infoclimat refusée : « Wrong IP address ». Cette clé n'est acceptée que depuis une adresse IP précise, or les serveurs GitHub changent d'adresse à chaque exécution. Les appels suivants sont suspendus pour ne pas surcharger Infoclimat.",
   "Observations ignorées : adresse IP non autorisée pour cette clé (« Wrong IP address »)."
  ],
@@ -14,7 +14,7 @@
   "2026-10-29.json",
   "2026-10-30.json"
  ],
- "genere_utc": "2026-12-08T16:37Z",
+ "genere_utc": "2026-12-09T01:28Z",
  "infoclimat_bloque": "adresse IP non autorisée pour cette clé (« Wrong IP address »)",
  "infos": [
   "Clé Infoclimat reçue : 54 caractères"
