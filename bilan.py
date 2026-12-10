@@ -45,7 +45,9 @@ def num(x):
 
 
 def fr(x, nd=1, signe=False):
-    s = f"{x:+.{nd}f}" if signe else f"{x:.{nd}f}"
+    if round(x, nd) == 0:                        # pas de « -0,0 »
+        x = 0.0
+    s = f"{x:+.{nd}f}" if (signe and x != 0) else f"{x:.{nd}f}"
     return s.replace(".", ",")
 
 
@@ -216,6 +218,15 @@ def section(titre, R, noms):
     return "".join(out)
 
 
+def jsonable(o):
+    """Clés composées (commune, station) -> texte, pour pouvoir écrire le fichier JSON."""
+    if isinstance(o, dict):
+        return {(" / ".join(map(str, k)) if isinstance(k, tuple) else str(k)): jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [jsonable(x) for x in o]
+    return o
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dossier", default="data", help="dossier des données (défaut : data)")
@@ -243,7 +254,7 @@ def main():
     print(rapport)
     dossier.mkdir(parents=True, exist_ok=True)
     (dossier / "bilan.md").write_text(rapport, encoding="utf-8")
-    (dossier / "bilan.json").write_text(json.dumps({"modele_a_la_station": A, "valeurs_de_la_page": B}, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    (dossier / "bilan.json").write_text(json.dumps(jsonable({"modele_a_la_station": A, "valeurs_de_la_page": B}), ensure_ascii=False, indent=1, default=str), encoding="utf-8")
     print(f"\nRapport écrit dans {dossier / 'bilan.md'} et {dossier / 'bilan.json'}")
 
 

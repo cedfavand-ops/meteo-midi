@@ -456,17 +456,26 @@ def tendance(d, nb_jours=3, payloads=None):
     out = []
     for k in range(1, nb_jours + 1):
         dj = d + timedelta(days=k)
-        tns, txs, codes = [], [], []
+        tns, txs, codes, rrs, gms, dirs = [], [], [], [], [], []
         for st in sts:
             t_all = [x for t in frange(utc_dt(dj - timedelta(days=1), 18), utc_dt(dj, 18)) if (x := st.mean("temperature_2m", t)) is not None]
             t_jour = [x for t in frange(utc_dt(dj, 6), utc_dt(dj, 18)) if (x := st.mean("temperature_2m", t)) is not None]
             if len(t_all) >= 18: tns.append(min(t_all))                 # fenêtre suffisamment couverte par les modèles
             if len(t_jour) >= 8: txs.append(max(t_jour))
+            s0, e0, h1 = utc_dt(dj - timedelta(days=1), 18), utc_dt(dj, 18), timedelta(hours=1)
+            pr = [x for t in frange(s0 + h1, e0) if (x := st.mean("precipitation", t)) is not None]
+            if len(pr) >= 18: rrs.append(sum(pr))                        # cumul de la journée (18 h UTC -> 18 h UTC)
+            gs = [(x, t) for t in frange(s0 + h1, e0) if (x := st.mean("wind_gusts_10m", t)) is not None]
+            if len(gs) >= 18:
+                gx, tx_ = max(gs)
+                gms.append(gx); dirs.append((st.direction(tx_), gx))     # rafale maximale de la ville et sa direction
             for _, _, (a, b) in ECHEANCES:
                 if st.mean("temperature_2m", loc_to_utc(dj, (a + b) // 2)) is None:      # pas de donnée de modèle pour ce créneau
                     continue
                 codes.append(picto(st, loc_to_utc(dj, a), loc_to_utc(dj, b)))
         out.append({"date": dj, "tn": rnd(sum(tns) / len(tns)) if tns else None, "tx": rnd(sum(txs) / len(txs)) if txs else None,
+                    "rr": sum(rrs) / len(rrs) if rrs else None, "g": r10(sum(gms) / len(gms)) if gms else None,
+                    "gd": vec_dir([(dd, w) for dd, w in dirs if dd is not None]) if dirs else None,
                     "picto": picto_jour(codes), "villes": len(sts)})
     return out
 
@@ -1790,11 +1799,14 @@ def tendance_html(tend):
         cartes.append(f'<article class="tc"><div class="td">{cap(JOURS[dj.weekday()])}<b>{dj.day} {MOIS[dj.month-1]}</b></div>'
                       f'<div class="tp">{icon_html(j["picto"]) if j["picto"] else ""}</div>'
                       f'<div class="tt tx">{temp_cell(j["tx"])}</div><div class="tt tn">{temp_cell(j["tn"])}</div>'
-                      f'<div class="tl">maximale · minimale</div></article>')
+                      f'<div class="tl">maximale · minimale</div>'
+                      f'<div class="tf"><div class="ti"><span class="a">Pluie sur 24 h</span><span class="v">'
+                      f'{classe_pluie(j["rr"]) if j.get("rr") is not None else "–"} <small>mm</small></span></div>'
+                      f'<div class="ti"><span class="a">Rafale max</span><span class="v">{wind_cell(j.get("g"), j.get("gd"))}</span></div></div></article>')
     noms = {n for n, _, _ in STATIONS}
     villes = [v for v in TENDANCE_VILLES if v in noms]
     return ('<div class="tgrid">' + "".join(cartes) + "</div>"
-            f'<p class="tnote">Températures : moyenne de {len(villes)} villes ({", ".join(villes)}). Pictogramme global de la journée (6 h - 18 h). '
+            f'<p class="tnote">Températures : moyenne de {len(villes)} villes ({", ".join(villes)}). Pictogramme global de la journée (6 h - 18 h) ; pluie : cumul moyen sur 24 h ; rafale max : moyenne des maxima des villes. '
             "Modèles : ICON-EU, ECMWF IFS et ARPEGE Europe, moyennés. La fiabilité diminue avec l’échéance.</p>")
 
 def mobile_cards(rows):
@@ -1822,6 +1834,10 @@ EXTRA_CSS = """
 .tc .tp .pic{height:104px}.tc .tp .emo{font-size:76px;line-height:104px}
 .tc .tx b{font-size:46px;color:#ff1f1f}.tc .tn b{font-size:32px;color:#4dc3ff}
 .tc .tl{color:var(--mut);font-size:12px;margin-top:4px}
+.tc .tf{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+.tc .ti{display:flex;flex-direction:column;align-items:center;gap:2px}
+.tc .ti .a{color:var(--mut);font-size:12px}.tc .ti .v{font-size:17px;font-weight:600;white-space:nowrap}
+.tc .ti .v small{font-size:11px;color:var(--mut);font-weight:400}.tc .ti .v b{font-size:19px}
 .tnote{text-align:center;color:var(--mut);font-size:12.5px;max-width:880px;margin:10px auto 0;line-height:1.55}
 /* ---- fiches pour smartphone ---- */
 .mcards{display:none}
@@ -1852,6 +1868,8 @@ EXTRA_CSS = """
   .tc{padding:10px 4px}.tc .td{font-size:12px}.tc .td b{font-size:14px}
   .tc .tp{height:70px;margin:6px 0 4px}.tc .tp .pic{height:64px}.tc .tp .emo{font-size:46px;line-height:64px}
   .tc .tx b{font-size:28px}.tc .tn b{font-size:20px}.tc .tl{font-size:10px}
+  .tc .tf{grid-template-columns:1fr;gap:4px;margin-top:8px;padding-top:6px}
+  .tc .ti .a{font-size:10px}.tc .ti .v{font-size:13px}.tc .ti .v b{font-size:15px}.tc .ti .v small{font-size:9px}.tc .ti .wa{width:14px;height:14px}
   footer{font-size:11px}
 }
 """
