@@ -56,6 +56,7 @@ STATIONS = [
 ]
 
 ZONE_DEMANDEE = {}      # commune -> zone indiquée dans communes.json (facultatif)
+PICTOS_ATMOGRAMME = ["dessines"]   # "dessines" (soleil/lune dessinés dans la page) ou "meteoblue" (fichiers PNG) ; clé "_pictos_atmogramme" de communes.json
 TENDANCE_VILLES = ["Pierrelatte", "Bagnols/Cèze", "Alès", "Avignon", "Nîmes"]   # villes dont on fait la moyenne (clé "_tendance" de communes.json)
 TENDANCE_MODELES = {"icon_eu": 1.0, "ecmwf_ifs025": 1.0, "meteofrance_arpege_europe": 1.0}   # modèles qui couvrent J+2 à J+4
 
@@ -90,6 +91,8 @@ def _charger_stations(defaut):
         return defaut
     connus = {n: (la, lo) for n, la, lo in defaut}
     out = []
+    if data.get("_pictos_atmogramme") in ("dessines", "meteoblue"):
+        PICTOS_ATMOGRAMME[0] = data["_pictos_atmogramme"]
     if isinstance(data.get("_tendance"), list) and data["_tendance"]:
         TENDANCE_VILLES[:] = [str(x) for x in data["_tendance"]]
     for nom, v in data.items():
@@ -1485,8 +1488,8 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     try { history.replaceState(null, '', v === 'carte' ? '#carte' : v === 'tendance' ? '#tendance' : location.pathname + location.search); } catch(e) {}
   }
   document.querySelectorAll('.tabs button[data-v]').forEach(function(b){b.onclick=function(){view(b.dataset.v);};});
-  // ---------- Pictogrammes de nuit : dessinés ici quand les fichiers NN_night.png de meteoblue ne sont pas dans le dossier icons
-  // m : lune (1 seule, 2 derrière un grand nuage, 3 petite) ; n : nuage (1 petit … 4 couvert, 5-6 nuage de précipitation) ;
+  // ---------- Pictogrammes dessinés (jour : soleil, nuit : lune) pour l'atmogramme
+  // m : astre (1 seul, 2 derrière un grand nuage, 3 petit) ; n : nuage (1 petit … 4 couvert, 5-6 nuage de précipitation) ;
   // c : cirrus (1-2) ; h : brume ; b : brouillard ; p : précipitation (r pluie, l faible, R forte, s neige, S forte, t faible, x mêlée) ; o : orage
   var NUIT = {
     1:{m:1}, 2:{m:1,c:1}, 3:{m:1,c:2}, 4:{m:1,n:1}, 5:{m:1,n:1,c:1}, 6:{m:1,n:1,c:2}, 7:{m:1,n:2}, 8:{m:1,n:2,c:1}, 9:{m:1,n:2,c:2},
@@ -1495,32 +1498,40 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     23:{n:5,p:'r'}, 24:{n:5,p:'s'}, 25:{n:5,p:'R'}, 26:{n:5,p:'S'}, 27:{n:5,p:'r',o:1}, 28:{n:5,p:'l',o:1}, 29:{n:5,p:'S',o:1}, 30:{n:5,p:'R',o:1},
     31:{m:3,n:6,p:'r'}, 32:{m:3,n:6,p:'s'}, 33:{n:5,p:'l'}, 34:{n:5,p:'t'}, 35:{n:5,p:'x'}
   };
-  function nuitSVG(code){                      // contenu d'un pictogramme de nuit, dans un repère 48 x 42
+  function picSVG(code, nuit){                 // contenu d'un pictogramme, dans un repère 48 x 42
     var s = NUIT[code]; if (!s) return '';
     var MOON = 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z', CLOUD = 'M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z';
-    var o = ['<rect x=".5" y=".5" width="47" height="41" rx="6" fill="url(#gNuit)" stroke="#2f5aa0" stroke-opacity=".7"/>'], i;
+    var C = nuit ? {cl:'#cdd7e8', cs:'#f4f7fc', cb:'#8c99b0', ci:'#d6e4ff', fog:'#a9b8cf', drop:'#5cb8ff', tile:'url(#gNuit)', edge:'#2f5aa0'}
+                 : {cl:'#f7faff', cs:'#c6d4e6', cb:'#b4c4da', ci:'#ffffff', fog:'#eaf1f9', drop:'#1f78d1', tile:'url(#gJour)', edge:'#3a79b8'};
+    var o = ['<rect x=".5" y=".5" width="47" height="41" rx="6" fill="' + C.tile + '" stroke="' + C.edge + '" stroke-opacity=".7"/>'], i;
     function gr(tr, inner){ return '<g transform="' + tr + '">' + inner + '</g>'; }
-    function moon(tr, op){ return gr(tr, '<path d="' + MOON + '" fill="#f6e7a8"' + (op ? ' opacity="' + op + '"' : '') + '/>'); }
-    function cloud(tr, fill){ return gr(tr, '<path d="' + CLOUD + '" fill="' + (fill || '#cdd7e8') + '" stroke="#f4f7fc" stroke-width="1" stroke-linejoin="round"/>'); }
-    function drop(x, y){ return '<path d="M' + x + ' ' + y + ' l-1.8 5.5" stroke="#5cb8ff" stroke-width="1.9" stroke-linecap="round"/>'; }
-    function flake(x, y){ return '<circle cx="' + x + '" cy="' + y + '" r="1.7" fill="#fff"/>'; }
+    function astre(tr){
+      if (nuit) return gr(tr, '<path d="' + MOON + '" fill="#f6e7a8"/>');
+      var r = '';
+      for (var k = 0; k < 8; k++) { var an = k * Math.PI / 4;
+        r += '<line x1="' + f1(12 + 7.6 * Math.cos(an)) + '" y1="' + f1(12 + 7.6 * Math.sin(an)) + '" x2="' + f1(12 + 10.8 * Math.cos(an)) + '" y2="' + f1(12 + 10.8 * Math.sin(an)) + '" stroke="#ffd04d" stroke-width="1.9" stroke-linecap="round"/>'; }
+      return gr(tr, r + '<circle cx="12" cy="12" r="5.4" fill="#ffd04d"/>');
+    }
+    function cloud(tr, fill){ return gr(tr, '<path d="' + CLOUD + '" fill="' + (fill || C.cl) + '" stroke="' + C.cs + '" stroke-width="1" stroke-linejoin="round"/>'); }
+    function drop(x, y){ return '<path d="M' + x + ' ' + y + ' l-1.8 5.5" stroke="' + C.drop + '" stroke-width="1.9" stroke-linecap="round"/>'; }
+    function flake(x, y){ return '<circle cx="' + x + '" cy="' + y + '" r="1.7" fill="#fff"' + (nuit ? '' : ' stroke="#9db8d8" stroke-width=".5"') + '/>'; }
     if (s.b) {                                 // brouillard : barres
-      [[8,10,34],[6,17,30],[10,24,34],[8,31,24]].forEach(function(b){ o.push('<rect x="' + b[0] + '" y="' + b[1] + '" width="' + b[2] + '" height="3.6" rx="1.8" fill="#a9b8cf" opacity=".9"/>'); });
+      [[8,10,34],[6,17,30],[10,24,34],[8,31,24]].forEach(function(b){ o.push('<rect x="' + b[0] + '" y="' + b[1] + '" width="' + b[2] + '" height="3.6" rx="1.8" fill="' + C.fog + '" opacity=".9"/>'); });
     }
     if (s.c) {                                 // cirrus : fins traits en haut à droite
-      o.push('<path d="M21 6 Q31 3 43 6 M25 10.5 Q33 8.5 41 10.5" stroke="#d6e4ff" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".9"/>');
-      if (s.c > 1) o.push('<path d="M6 9 Q12 7 19 9" stroke="#d6e4ff" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".8"/>');
+      o.push('<path d="M21 6 Q31 3 43 6 M25 10.5 Q33 8.5 41 10.5" stroke="' + C.ci + '" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".9"/>');
+      if (s.c > 1) o.push('<path d="M6 9 Q12 7 19 9" stroke="' + C.ci + '" stroke-width="1.5" fill="none" stroke-linecap="round" opacity=".8"/>');
     }
-    if (s.m === 1) o.push(s.n || s.h ? moon('translate(4,3) scale(1.0)') : moon('translate(8,6) scale(1.2)'));
-    if (s.m === 2) o.push(moon('translate(6,2) scale(1.05)'));
-    if (s.m === 3) o.push(moon('translate(2,1) scale(.8)'));
-    if (s.h) { o.push('<rect x="7" y="31" width="34" height="3" rx="1.5" fill="#a9b8cf" opacity=".5"/><rect x="11" y="36" width="26" height="3" rx="1.5" fill="#a9b8cf" opacity=".4"/>'); }
+    if (s.m === 1) o.push(s.n || s.h ? astre('translate(4,3) scale(1.0)') : astre('translate(8,6) scale(1.2)'));
+    if (s.m === 2) o.push(astre('translate(6,2) scale(1.05)'));
+    if (s.m === 3) o.push(astre('translate(0,0) scale(.85)'));
+    if (s.h) o.push('<rect x="7" y="31" width="34" height="3" rx="1.5" fill="' + C.fog + '" opacity=".6"/><rect x="11" y="36" width="26" height="3" rx="1.5" fill="' + C.fog + '" opacity=".5"/>');
     if (s.n === 1) o.push(cloud('translate(21,19) scale(.85)'));
     if (s.n === 2) o.push(cloud('translate(14,13) scale(1.05)'));
     if (s.n === 3) o.push(cloud('translate(8,12) scale(1.25)'));
-    if (s.n === 4) { o.push(cloud('translate(18,4) scale(1.05)', '#8c99b0')); o.push(cloud('translate(5,12) scale(1.3)')); }
+    if (s.n === 4) { o.push(cloud('translate(18,4) scale(1.05)', C.cb)); o.push(cloud('translate(5,12) scale(1.3)')); }
     if (s.n === 5) o.push(cloud('translate(6,3) scale(1.35)'));
-    if (s.n === 6) o.push(cloud('translate(12,6) scale(1.15)'));
+    if (s.n === 6) o.push(cloud('translate(15,8) scale(1.08)'));
     if (s.p) {
       var X = {r:[14,22,30], l:[18,26], R:[11,17,23,29,35], s:[14,22,30], S:[11,17,23,29,35], t:[18,26], x:[14,22,30]}[s.p];
       if (s.o) X = X.filter(function(x){ return Math.abs(x - 23) > 5; });          // la place centrale est pour l'éclair
@@ -1571,7 +1582,8 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     o.push('<svg viewBox="0 0 1000 570" width="100%" role="img" aria-label="Atmogramme de ' + esc(c.name) + '" style="display:block">');
     o.push('<defs><linearGradient id="gT" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4fc3f7" stop-opacity=".5"/>'
          + '<stop offset="1" stop-color="#4fc3f7" stop-opacity="0"/></linearGradient>'
-         + '<linearGradient id="gNuit" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#10264d"/><stop offset="1" stop-color="#1d3f76"/></linearGradient></defs>');
+         + '<linearGradient id="gNuit" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#10264d"/><stop offset="1" stop-color="#1d3f76"/></linearGradient>'
+         + '<linearGradient id="gJour" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4f9fe0"/><stop offset="1" stop-color="#7cc1f0"/></linearGradient></defs>');
     // --- Heures (en haut) puis ciel heure par heure (pictogrammes ; nuit : versions « night » si disponibles, sinon jour estompé)
     for (var hq = 0; hq < 24; hq++) {
       var ech = (hq === 8 || hq === 12 || hq === 16);
@@ -1582,9 +1594,9 @@ th.n.clk{cursor:pointer}th.n.clk:hover{color:var(--acc);text-decoration:underlin
     for (var q = 0; q < 24; q++) {
       var code = H.pi ? H.pi[q] : null, inf = code != null ? IS[code] : null;
       if (!inf) continue;
-      var nuit = H.nu && H.nu[q], src = nuit ? inf.n : inf.d, lab = esc(inf.l + (nuit ? ' (nuit)' : ''));
+      var nuit = H.nu && H.nu[q], dessin = (D.pictos || 'dessines') === 'dessines', src = dessin ? null : (nuit ? inf.n : inf.d), lab = esc(inf.l + (nuit ? ' (nuit)' : ''));
       if (src) o.push('<image href="' + src + '" x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" preserveAspectRatio="xMidYMid meet"><title>' + lab + '</title></image>');
-      else if (nuit && NUIT[code]) o.push('<svg x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" viewBox="0 0 48 42" preserveAspectRatio="xMidYMid meet"><title>' + lab + '</title>' + nuitSVG(code) + '</svg>');
+      else if (NUIT[code] && (dessin || nuit)) o.push('<svg x="' + f1(x0 + q * sw + 0.6) + '" y="20" width="' + f1(sw - 1.2) + '" height="40" viewBox="0 0 48 42" preserveAspectRatio="xMidYMid meet"><title>' + lab + '</title>' + picSVG(code, nuit) + '</svg>');
       else o.push(tx(X(q), 52, inf.e, '#fff', 28, 'middle', nuit ? ' opacity=".5"' : ''));
     }
     o.push('<g transform="translate(0,68)">');
@@ -1738,7 +1750,7 @@ def map_payload(rows, d):
             "gdd": round(r["gmax_dir"]) if r["gmax_dir"] is not None else None,
             "hr": r.get("hourly")})
     codes = sorted({e["p"] for c in com for e in c["ech"]} | {k for c in com for k in ((c.get("hr") or {}).get("pi") or [])})
-    data = {"jour": f"{JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month-1]}", "communes": com,
+    data = {"jour": f"{JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month-1]}", "pictos": PICTOS_ATMOGRAMME[0], "communes": com,
             "icons": {str(k): icon_html(k) for k in codes},
             "isrc": {str(k): {"d": icon_src(k, "day"), "n": icon_src(k, "night"), "l": PICTO_FR.get(k, ""), "e": emoji_pour(k)}
                      for k in codes}}
