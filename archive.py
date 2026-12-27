@@ -242,31 +242,52 @@ def obs_metrics(rows, d):
 
 def run_obs(today, token, lookback=3, exiger_prevision=True):
     """Télécharge les observations des `lookback` derniers jours. En mode normal, seuls les jours dont la prévision
-    est archivée sont traités ; en mode autonome (exiger_prevision=False), tous les jours le sont."""
+    est archivée sont traités ; en mode autonome (exiger_prevision=False), tous les jours le sont.
+    Une seule requête par station et par période de 7 jours consécutifs (au lieu d'une par jour)."""
+    jours = []
     for k in range(1, lookback + 1):
-        if IC_BLOQUE["raison"]:
-            note(f"Observations ignorées : {IC_BLOQUE['raison']}.")
-            return
         d = today - timedelta(days=k)
-        ffile = DATA / "forecasts" / f"{d}.json"
-        if exiger_prevision and not ffile.exists():
+        if exiger_prevision and not (DATA / "forecasts" / f"{d}.json").exists():
             continue
-        ofile = DATA / "obs" / f"{d}.json"
-        obs = jload(ofile, {})
-        todo = [i for i in REF_IDS
-                if not any(v is not None for key, v in (obs.get(i) or {}).items() if key != "n")]
-        for i in todo:
-            data = ic_get([i], d - timedelta(days=1), d + timedelta(days=1), token)
+        jours.append(d)
+    if not jours:
+        return
+    if IC_BLOQUE["raison"]:
+        note(f"Observations ignorées : {IC_BLOQUE['raison']}.")
+        return
+    obs = {d: jload(DATA / "obs" / f"{d}.json", {}) for d in jours}
+    besoin = {}                                              # station -> jours manquants
+    for d in jours:
+        for i in REF_IDS:
+            e = obs[d].get(i) or {}
+            if not any(v is not None for key, v in e.items() if key != "n"):
+                besoin.setdefault(i, []).append(d)
+    for i, ds in besoin.items():
+        ds = sorted(ds)
+        blocs, cur = [], [ds[0]]
+        for d in ds[1:]:
+            if (d - cur[-1]).days <= 1 and len(cur) < 7:
+                cur.append(d)
+            else:
+                blocs.append(cur); cur = [d]
+        blocs.append(cur)
+        for bloc in blocs:
+            if IC_BLOQUE["raison"]:
+                break
+            data = ic_get([i], bloc[0] - timedelta(days=1), bloc[-1] + timedelta(days=1), token)
             if data is None:
-                if IC_BLOQUE["raison"]:
-                    break
                 continue
-            obs[i] = obs_metrics(parse_rows(data.get("hourly", {}).get(i, [])), d)
+            rows = parse_rows(data.get("hourly", {}).get(i, []))
+            for d in bloc:
+                obs[d][i] = obs_metrics(rows, d)
             time.sleep(1)
-        if obs:                                              # jamais de fichier vide
-            jdump(ofile, obs)
-            note(f"Observations {d} : {len(obs)}/{len(REF_IDS)} stations enregistrées.", erreur=False)
-            if ffile.exists():
+    for d in sorted(jours):
+        if IC_BLOQUE["raison"] and not obs[d]:
+            continue
+        if obs[d]:                                           # jamais de fichier vide
+            jdump(DATA / "obs" / f"{d}.json", obs[d])
+            note(f"Observations {d} : {len(obs[d])}/{len(REF_IDS)} stations enregistrées.", erreur=False)
+            if (DATA / "forecasts" / f"{d}.json").exists():
                 compare(d)
         elif not IC_BLOQUE["raison"]:
             note(f"Observations {d} : aucune station récupérée.")
